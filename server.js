@@ -69,18 +69,19 @@ async function load() {
     }
   }
   db.users ||= []; db.workspaces ||= []; db.sessions ||= [];
+  for(const ws of db.workspaces){for(const task of ws.tasks||[]){if(!Array.isArray(task.comments)){task.legacyCommentCount=Number(task.comments)||0;task.comments=[];}}}
   db.sessions = db.sessions.filter(s => s.expiresAt > Date.now());
   await persist();
 }
-function getWorkspaceFor(userId) { return db.workspaces.find(w => w.memberIds.includes(userId)); }
-function currentUser(req) {
+function getWorkspacesFor(userId) { return db.workspaces.filter(w => w.memberIds.includes(userId)); }
+function currentSession(req) {
   const raw = readCookie(req, SESSION_COOKIE);
   if (!raw) return null;
-  const session = db.sessions.find(s => s.tokenHash === digest(raw) && s.expiresAt > Date.now());
-  return session && db.users.find(u => u.id === session.userId) || null;
+  return db.sessions.find(s => s.tokenHash === digest(raw) && s.expiresAt > Date.now()) || null;
 }
+function currentUser(req) { const session=currentSession(req);return session&&db.users.find(u=>u.id===session.userId)||null; }
 function requireUser(req) { const user = currentUser(req); if (!user) fail(401, 'Sign in to continue.'); return user; }
-function requireWorkspace(user) { const ws = getWorkspaceFor(user.id); if (!ws) fail(404, 'Create or join a workspace first.'); return ws; }
+function requireWorkspace(req,user) { const session=currentSession(req), workspaces=getWorkspacesFor(user.id), ws=workspaces.find(w=>w.id===session?.workspaceId)||workspaces[0]; if (!ws) fail(404, 'Create or join a workspace first.'); return ws; }
 function isAdmin(ws, userId) { return ws.ownerId === userId || ws.adminIds.includes(userId); }
 function requireAdmin(ws, user) { if (!isAdmin(ws, user.id)) fail(403, 'Workspace owner or admin access is required.'); }
 function memberFor(ws, userId) {
@@ -93,9 +94,10 @@ function workspaceView(ws, user) {
     members:ws.memberIds.map(mid=>memberFor(ws,mid)).filter(Boolean), tasks:ws.tasks,
     currentUser:publicUser(user), currentRole:user.id===ws.ownerId?'Owner':ws.adminIds.includes(user.id)?'Admin':'Member' };
 }
-function setSession(res, userId) {
+function workspaceSummaries(userId) { return getWorkspacesFor(userId).map(w=>({id:w.id,name:w.name,ownerId:w.ownerId,currentRole:userId===w.ownerId?'Owner':w.adminIds.includes(userId)?'Admin':'Member',memberCount:w.memberIds.length})); }
+function setSession(res, userId, workspaceId='') {
   const raw = token(), expiresAt = Date.now()+SESSION_MS;
-  db.sessions.push({ tokenHash:digest(raw), userId, expiresAt });
+  db.sessions.push({ tokenHash:digest(raw), userId, workspaceId, expiresAt });
   return persist().then(()=>res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${raw}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_MS/1000)}${process.env.NODE_ENV==='production'?'; Secure':''}`));
 }
 function clearSession(req,res) {
@@ -114,7 +116,7 @@ function checkOrigin(req) {
 function csvCell(value) { return `"${String(value ?? '').replace(/"/g,'""')}"`; }
 function toCsv(ws) {
   const cols=['Task','Description','Category','Created by','Assigned to','Status','Created at','Started at','Started by','Completed at','Completed by','Due date','Priority'];
-  const rows=ws.tasks.map(t=>{ const creator=memberFor(ws,t.creatorId), assignee=memberFor(ws,t.owner), starter=memberFor(ws,t.startedBy), completer=memberFor(ws,t.completedBy); return [t.title,t.description,t.category,creator?.name||'Former member',assignee?.name||'Former member',t.status,t.createdAt,t.startedAt,starter?.name||'',t.completedAt,completer?.name||'',t.due,t.priority]; });
+  const rows=ws.tasks.map(t=>{ const creator=memberFor(ws,t.creatorId), assignee=memberFor(ws,t.owner), starter=memberFor(ws,t.startedBy), completer=memberFor(ws,t.completedBy); return [t.title,t.description,t.category,creator?.name||t.creatorName||'Former member',assignee?.name||t.ownerName||'Unassigned',t.status,t.createdAt,t.startedAt,starter?.name||t.startedByName||'',t.completedAt,completer?.name||t.completedByName||'',t.due,t.priority]; });
   return '\ufeff'+[cols,...rows].map(row=>row.map(csvCell).join(',')).join('\r\n');
 }
 
@@ -148,8 +150,8 @@ async function route(req,res) {
       if (db.users.some(u=>u.username===username)) fail(409,'That username is already taken.');
       const user={id:id(),username,name,passwordHash:`${salt}:${hash}`,createdAt:now()}; db.users.push(user);
       if (invitedWorkspace) invitedWorkspace.memberIds.push(user.id);
-      await setSession(res,user.id); await persist();
-      return send(res,201,{ user:publicUser(user), joined:!!invitedWorkspace, workspace:invitedWorkspace?workspaceView(invitedWorkspace,user):null });
+      await setSession(res,user.id,invitedWorkspace?.id||'');if(invitedWorkspace)user.lastWorkspaceId=invitedWorkspace.id;await persist();
+      return send(res,201,{ user:publicUser(user), joined:!!invitedWorkspace, workspace:invitedWorkspace?workspaceView(invitedWorkspace,user):null,workspaces:workspaceSummaries(user.id) });
     }
     if (pathname === '/api/auth/login' && method === 'POST') {
       const key=req.socket.remoteAddress||'unknown', attempts=loginAttempts.get(key)||{count:0,reset:Date.now()+15*60*1000};
@@ -163,14 +165,16 @@ async function route(req,res) {
       const [salt,expected]=user.passwordHash.split(':'), actual=await scrypt(password,salt,64);
       if (!crypto.timingSafeEqual(Buffer.from(expected,'hex'),actual)) fail(401,'Username or password is incorrect.');
       loginAttempts.delete(key);
-      await setSession(res,user.id);
-      const ws=getWorkspaceFor(user.id);
-      return send(res,200,{user:publicUser(user),workspace:ws?workspaceView(ws,user):null});
+      const ws=getWorkspacesFor(user.id).find(w=>w.id===user.lastWorkspaceId)||getWorkspacesFor(user.id)[0]||null;
+      await setSession(res,user.id,ws?.id||'');
+      return send(res,200,{user:publicUser(user),workspace:ws?workspaceView(ws,user):null,workspaces:workspaceSummaries(user.id)});
     }
     if (pathname === '/api/auth/logout' && method === 'POST') { clearSession(req,res); await persist(); return send(res,200,{ok:true}); }
     if (pathname === '/api/auth/me' && method === 'GET') {
-      const user=currentUser(req); if (!user) return send(res,200,{user:null,workspace:null});
-      const ws=getWorkspaceFor(user.id); return send(res,200,{user:publicUser(user),workspace:ws?workspaceView(ws,user):null});
+      const session=currentSession(req),user=session&&db.users.find(u=>u.id===session.userId); if (!user) return send(res,200,{user:null,workspace:null,workspaces:[]});
+      const workspaces=getWorkspacesFor(user.id),ws=workspaces.find(w=>w.id===session.workspaceId)||workspaces[0]||null;
+      if(ws&&session.workspaceId!==ws.id){session.workspaceId=ws.id;user.lastWorkspaceId=ws.id;await persist();}
+      return send(res,200,{user:publicUser(user),workspace:ws?workspaceView(ws,user):null,workspaces:workspaceSummaries(user.id)});
     }
     const inviteMatch=pathname.match(/^\/api\/invites\/([A-Za-z0-9_-]+)$/);
     if (inviteMatch && method === 'GET') {
@@ -182,48 +186,70 @@ async function route(req,res) {
     if (acceptInviteMatch && method === 'POST') {
       const user=requireUser(req),ws=db.workspaces.find(w=>w.inviteHash===digest(acceptInviteMatch[1])&&w.inviteExpiresAt>Date.now());
       if(!ws)fail(400,'This invite is invalid, expired or has been revoked.');
-      if(getWorkspaceFor(user.id))fail(409,'This account already belongs to a workspace.');
-      if(ws.memberIds.length>=ws.memberLimit)fail(400,'This workspace is not accepting more members.');
-      ws.memberIds.push(user.id);await persist();return send(res,200,{workspace:workspaceView(ws,user)});
+      if(!ws.memberIds.includes(user.id)){if(ws.memberIds.length>=ws.memberLimit)fail(400,'This workspace is not accepting more members.');ws.memberIds.push(user.id);}
+      const session=currentSession(req);session.workspaceId=ws.id;user.lastWorkspaceId=ws.id;await persist();return send(res,200,{workspace:workspaceView(ws,user),workspaces:workspaceSummaries(user.id)});
+    }
+    if(pathname==='/api/workspaces'&&method==='GET'){
+      const user=requireUser(req);return send(res,200,{workspaces:workspaceSummaries(user.id)});
+    }
+    if(pathname==='/api/workspace/select'&&method==='POST'){
+      const user=requireUser(req),data=await body(req),ws=db.workspaces.find(w=>w.id===data.workspaceId&&w.memberIds.includes(user.id));
+      if(!ws)fail(404,'You are not a member of that board.');const session=currentSession(req);session.workspaceId=ws.id;user.lastWorkspaceId=ws.id;await persist();return send(res,200,{workspace:workspaceView(ws,user),workspaces:workspaceSummaries(user.id)});
     }
     if (pathname === '/api/workspace' && method === 'POST') {
-      const user=requireUser(req); if (getWorkspaceFor(user.id)) fail(409,'You already belong to a workspace.');
+      const user=requireUser(req);
       const data=await body(req), name=String(data.name||'').trim(); if(!name||name.length>100)fail(400,'Workspace name is required and must be under 100 characters.');
-      if (getWorkspaceFor(user.id)) fail(409,'You already belong to a workspace.');
       const ws={id:id(),name,ownerId:user.id,adminIds:[],memberIds:[user.id],memberLimit:100,inviteHash:'',inviteExpiresAt:0,inviteCreatedAt:'',background:'https://images.unsplash.com/photo-1498050108023-c5249f4df085?auto=format&fit=crop&w=2000&q=85',customBg:'',tasks:[]};
-      db.workspaces.push(ws); await persist(); return send(res,201,{workspace:workspaceView(ws,user)});
+      db.workspaces.push(ws);const session=currentSession(req);session.workspaceId=ws.id;user.lastWorkspaceId=ws.id;await persist();return send(res,201,{workspace:workspaceView(ws,user),workspaces:workspaceSummaries(user.id)});
     }
     if (pathname === '/api/workspace' && method === 'GET') {
-      const user=requireUser(req), ws=requireWorkspace(user); return send(res,200,{workspace:workspaceView(ws,user)});
+      const user=requireUser(req), ws=requireWorkspace(req,user); return send(res,200,{workspace:workspaceView(ws,user),workspaces:workspaceSummaries(user.id)});
     }
     if (pathname === '/api/workspace' && method === 'PATCH') {
-      const user=requireUser(req), ws=requireWorkspace(user), data=await body(req); requireAdmin(ws,user);
+      const user=requireUser(req), ws=requireWorkspace(req,user), data=await body(req); requireAdmin(ws,user);
       if (data.name !== undefined) { const name=String(data.name).trim(); if(!name||name.length>100)fail(400,'Workspace name is invalid.'); ws.name=name; }
       if (data.background !== undefined) { const b=String(data.background); if(!/^https:\/\//.test(b))fail(400,'Background URL must use HTTPS.'); ws.background=b; }
       if (data.customBg !== undefined) { const b=String(data.customBg); if (b && (!/^data:image\/(png|jpeg|webp);base64,/.test(b)||b.length>5_000_000)) fail(400,'Use a PNG, JPEG or WebP image under 3.75 MB.'); ws.customBg=b; }
       await persist(); return send(res,200,{workspace:workspaceView(ws,user)});
     }
     if (pathname === '/api/workspace/invite' && method === 'POST') {
-      const user=requireUser(req),ws=requireWorkspace(user);requireAdmin(ws,user);
+      const user=requireUser(req),ws=requireWorkspace(req,user);requireAdmin(ws,user);
       const code=token();ws.inviteHash=digest(code);ws.inviteExpiresAt=Date.now()+30*24*60*60*1000;ws.inviteCreatedAt=now();await persist();return send(res,200,{inviteCode:code,expiresAt:new Date(ws.inviteExpiresAt).toISOString()});
     }
+    if (pathname === '/api/workspace/invite/rotate' && method === 'POST') {
+      const user=requireUser(req),ws=requireWorkspace(req,user);requireAdmin(ws,user);
+      const code=token();ws.inviteHash=digest(code);ws.inviteExpiresAt=Date.now()+30*24*60*60*1000;ws.inviteCreatedAt=now();await persist();return send(res,200,{inviteCode:code,expiresAt:new Date(ws.inviteExpiresAt).toISOString()});
+    }
+    if (pathname === '/api/workspace/invite' && method === 'DELETE') {
+      const user=requireUser(req),ws=requireWorkspace(req,user);requireAdmin(ws,user);ws.inviteHash='';ws.inviteExpiresAt=0;ws.inviteCreatedAt='';await persist();return send(res,200,{ok:true});
+    }
     if (pathname === '/api/workspace/members' && method === 'PATCH') {
-      const user=requireUser(req),ws=requireWorkspace(user);requireAdmin(ws,user);const data=await body(req),target=String(data.userId||''),role=data.role;
+      const user=requireUser(req),ws=requireWorkspace(req,user);requireAdmin(ws,user);const data=await body(req),target=String(data.userId||''),role=data.role;
       if(target===ws.ownerId)fail(400,'The workspace owner role cannot be changed.');
       if(!ws.memberIds.includes(target)||!['Admin','Member'].includes(role))fail(400,'Invalid member or role.');
       ws.adminIds=ws.adminIds.filter(x=>x!==target);if(role==='Admin')ws.adminIds.push(target);await persist();return send(res,200,{workspace:workspaceView(ws,user)});
     }
     if (pathname === '/api/tasks' && method === 'POST') {
-      const user=requireUser(req),ws=requireWorkspace(user),data=await body(req),title=String(data.title||'').trim();
+      const user=requireUser(req),ws=requireWorkspace(req,user),data=await body(req),title=String(data.title||'').trim();
       if(!title||title.length>200)fail(400,'Task title is required and must be under 200 characters.');
       const owner=String(data.owner||user.id);if(!ws.memberIds.includes(owner))fail(400,'Assignee must be a workspace member.');if(owner!==user.id&&!isAdmin(ws,user.id))fail(403,'Only admins can assign tasks to another person.');
       const status=['todo','doing','done'].includes(data.status)?data.status:'todo', created=now();
-      const task={id:id(),title,description:String(data.description||'').slice(0,5000),category:String(data.category||'General').trim().slice(0,60)||'General',status,owner,creatorId:user.id,createdAt:created,startedAt:status==='todo'?'':created,startedBy:status==='todo'?'':user.id,completedAt:status==='done'?created:'',completedBy:status==='done'?user.id:'',due:String(data.due||''),priority:['Low','Medium','High'].includes(data.priority)?data.priority:'Medium',comments:0};
+      const task={id:id(),title,description:String(data.description||'').slice(0,5000),category:String(data.category||'General').trim().slice(0,60)||'General',status,owner,ownerName:db.users.find(u=>u.id===owner)?.name||'',creatorId:user.id,creatorName:user.name,createdAt:created,startedAt:status==='todo'?'':created,startedBy:status==='todo'?'':user.id,startedByName:status==='todo'?'':user.name,completedAt:status==='done'?created:'',completedBy:status==='done'?user.id:'',completedByName:status==='done'?user.name:'',due:String(data.due||''),priority:['Low','Medium','High'].includes(data.priority)?data.priority:'Medium',comments:[],legacyCommentCount:0};
       ws.tasks.unshift(task);await persist();return send(res,201,{task});
+    }
+    const commentMatch=pathname.match(/^\/api\/tasks\/([a-f0-9-]+)\/comments(?:\/([a-f0-9-]+))?$/i);
+    if(commentMatch&&method==='GET'){
+      const user=requireUser(req),ws=requireWorkspace(req,user),task=ws.tasks.find(t=>t.id===commentMatch[1]);if(!task)fail(404,'Task not found.');return send(res,200,{comments:Array.isArray(task.comments)?task.comments:[]});
+    }
+    if(commentMatch&&method==='POST'&&!commentMatch[2]){
+      const user=requireUser(req),ws=requireWorkspace(req,user),task=ws.tasks.find(t=>t.id===commentMatch[1]);if(!task)fail(404,'Task not found.');const data=await body(req),text=String(data.text||'').trim();if(!text||text.length>3000)fail(400,'Comment must be between 1 and 3000 characters.');task.comments=Array.isArray(task.comments)?task.comments:[];const comment={id:id(),authorId:user.id,authorName:user.name,text,createdAt:now()};task.comments.push(comment);await persist();return send(res,201,{comment});
+    }
+    if(commentMatch&&method==='DELETE'&&commentMatch[2]){
+      const user=requireUser(req),ws=requireWorkspace(req,user),task=ws.tasks.find(t=>t.id===commentMatch[1]);if(!task)fail(404,'Task not found.');task.comments=Array.isArray(task.comments)?task.comments:[];const comment=task.comments.find(c=>c.id===commentMatch[2]);if(!comment)fail(404,'Comment not found.');if(comment.authorId!==user.id&&!isAdmin(ws,user.id))fail(403,'Only the comment author or an admin can delete this comment.');task.comments=task.comments.filter(c=>c.id!==comment.id);await persist();return send(res,200,{ok:true});
     }
     const taskMatch=pathname.match(/^\/api\/tasks\/([a-f0-9-]+)$/i);
     if (taskMatch && method === 'PATCH') {
-      const user=requireUser(req),ws=requireWorkspace(user),task=ws.tasks.find(t=>t.id===taskMatch[1]);if(!task)fail(404,'Task not found.');const data=await body(req);
+      const user=requireUser(req),ws=requireWorkspace(req,user),task=ws.tasks.find(t=>t.id===taskMatch[1]);if(!task)fail(404,'Task not found.');const data=await body(req);
       const canEdit=isAdmin(ws,user.id)||task.creatorId===user.id||task.owner===user.id;if(!canEdit)fail(403,'Only the task creator, assignee or an admin can edit this task.');
       for(const field of ['title','description','category','due','priority'])if(data[field]!==undefined){
         const value=String(data[field]).trim();
@@ -234,20 +260,23 @@ async function route(req,res) {
         if(field==='priority'&&!['Low','Medium','High'].includes(value))fail(400,'Invalid priority.');
         task[field]=value;
       }
-      if(data.owner!==undefined){if(!isAdmin(ws,user.id))fail(403,'Only admins can reassign tasks.');if(!ws.memberIds.includes(data.owner))fail(400,'Assignee must be a workspace member.');task.owner=data.owner;}
-      if(data.status!==undefined){if(!['todo','doing','done'].includes(data.status))fail(400,'Invalid task status.');task.status=data.status;if((data.status==='doing'||data.status==='done')&&!task.startedAt){task.startedAt=now();task.startedBy=user.id;}if(data.status==='done'&&!task.completedAt){task.completedAt=now();task.completedBy=user.id;}if(data.status!=='done'){task.completedAt='';task.completedBy='';}}
+      if(data.owner!==undefined){if(!isAdmin(ws,user.id))fail(403,'Only admins can reassign tasks.');if(!ws.memberIds.includes(data.owner))fail(400,'Assignee must be a workspace member.');task.owner=data.owner;task.ownerName=db.users.find(u=>u.id===data.owner)?.name||'';}
+      if(data.status!==undefined){if(!['todo','doing','done'].includes(data.status))fail(400,'Invalid task status.');task.status=data.status;if((data.status==='doing'||data.status==='done')&&!task.startedAt){task.startedAt=now();task.startedBy=user.id;task.startedByName=user.name;}if(data.status==='done'&&!task.completedAt){task.completedAt=now();task.completedBy=user.id;task.completedByName=user.name;}if(data.status!=='done'){task.completedAt='';task.completedBy='';task.completedByName='';}}
       await persist();return send(res,200,{task});
     }
     if (taskMatch && method === 'DELETE') {
-      const user=requireUser(req),ws=requireWorkspace(user),task=ws.tasks.find(t=>t.id===taskMatch[1]);if(!task)fail(404,'Task not found.');if(!isAdmin(ws,user.id)&&task.creatorId!==user.id)fail(403,'Only the task creator or an admin can delete this task.');ws.tasks=ws.tasks.filter(t=>t.id!==task.id);await persist();return send(res,200,{ok:true});
+      const user=requireUser(req),ws=requireWorkspace(req,user),task=ws.tasks.find(t=>t.id===taskMatch[1]);if(!task)fail(404,'Task not found.');if(!isAdmin(ws,user.id)&&task.creatorId!==user.id)fail(403,'Only the task creator or an admin can delete this task.');ws.tasks=ws.tasks.filter(t=>t.id!==task.id);await persist();return send(res,200,{ok:true});
     }
     if (pathname === '/api/export.csv' && method === 'GET') {
-      const user=requireUser(req),ws=requireWorkspace(user);requireAdmin(ws,user);res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="${ws.name.toLowerCase().replace(/[^a-z0-9]+/g,'-')}-tasks.csv"`,'Cache-Control':'no-store'});return res.end(toCsv(ws));
+      const user=requireUser(req),ws=requireWorkspace(req,user);requireAdmin(ws,user);res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="${ws.name.toLowerCase().replace(/[^a-z0-9]+/g,'-')}-tasks.csv"`,'Cache-Control':'no-store'});return res.end(toCsv(ws));
     }
     if (pathname === '/api/account' && method === 'DELETE') {
-      const user=requireUser(req),ws=getWorkspaceFor(user.id);
-      if(ws?.ownerId===user.id){db.workspaces=db.workspaces.filter(w=>w.id!==ws.id);}
-      else if(ws){ws.memberIds=ws.memberIds.filter(x=>x!==user.id);ws.adminIds=ws.adminIds.filter(x=>x!==user.id);ws.tasks=ws.tasks.filter(t=>t.owner!==user.id&&t.creatorId!==user.id);}
+      const user=requireUser(req);
+      for(const ws of [...getWorkspacesFor(user.id)]){
+        if(ws.ownerId===user.id){const successor=ws.memberIds.find(mid=>mid!==user.id&&ws.adminIds.includes(mid))||ws.memberIds.find(mid=>mid!==user.id);if(successor){ws.ownerId=successor;ws.adminIds=ws.adminIds.filter(mid=>mid!==successor&&mid!==user.id);}else{db.workspaces=db.workspaces.filter(w=>w.id!==ws.id);continue;}}
+        for(const task of ws.tasks){if(task.creatorId===user.id)task.creatorName=user.name;if(task.owner===user.id){task.ownerName=user.name;task.owner=null;}if(task.startedBy===user.id)task.startedByName=user.name;if(task.completedBy===user.id)task.completedByName=user.name;for(const comment of task.comments||[])if(comment.authorId===user.id)comment.authorName=user.name;}
+        ws.memberIds=ws.memberIds.filter(x=>x!==user.id);ws.adminIds=ws.adminIds.filter(x=>x!==user.id);
+      }
       db.users=db.users.filter(u=>u.id!==user.id);db.sessions=db.sessions.filter(s=>s.userId!==user.id);clearSession(req,res);await persist();return send(res,200,{ok:true});
     }
     return send(res,404,{error:'API route not found.'});
