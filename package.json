@@ -1,0 +1,9 @@
+{
+  "name": "orbit-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Organisation task board with server-side auth and storage",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "mongodb": "^6.0.0" },
+  "engines": { "node": ">=18" }
+}
